@@ -1415,11 +1415,19 @@ static void ggml_backend_rknpu_device_get_props(ggml_backend_dev_t dev, struct g
 static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     UNUSED(dev);
 
+    if (ggml_get_src_scale(op, 0)) {
+        return false;
+    }
+
     // Getting the current device configuration
     const auto& config = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
 
     switch (op->op) {
         case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
             return true;
 
         case GGML_OP_MUL_MAT: {
@@ -1447,6 +1455,11 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
 
             // Checking if activation type matches the supported operation
             if (src1->type != GGML_TYPE_F32) {
+                return false;
+            }
+
+            // Rejecting activation precision that the NPU cannot provide
+            if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                 return false;
             }
 
