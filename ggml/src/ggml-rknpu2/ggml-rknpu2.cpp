@@ -1440,9 +1440,9 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
                 return false;
             }
 
-            // Rejecting zero-dimension ops
-            if (src0->ne[0] == 0 || src0->ne[1] == 0 ||
-                src1->ne[0] == 0 || src1->ne[1] == 0) {
+            // Rejecting zero-dimension weights
+            // An empty activation batch must stay here: a rejection makes the scheduler copy packed weights to the CPU
+            if (src0->ne[0] == 0 || src0->ne[1] == 0) {
                 return false;
             }
 
