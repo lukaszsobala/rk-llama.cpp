@@ -214,6 +214,20 @@ RKNPU_CORES="0" ./build/bin/llama-cli -m ./model.gguf
 RKNPU_CORES="0,2" ./build/bin/llama-cli -m ./model.gguf
 ```
 
+### Q: How can I speed up token generation?
+Set `GOMP_SPINCOUNT=3000000`. During generation the CPU threads wait for the NPU many times per token. With the default spin count of OpenMP, they fall asleep in each wait, and waking them up costs more than the CPU work itself. With a higher spin count, the threads stay awake for about 10 ms and then sleep, so an idle server does not keep the CPU busy. On an RK3588 this gave +29-38% generation speed across dense, hybrid and MoE models. Do not use `OMP_WAIT_POLICY=active`: it gives the same speed, but the threads never sleep.
+
+```sh
+GOMP_SPINCOUNT=3000000 taskset -c 4-7 ./build/bin/llama-server -m ./model.gguf -t 4
+```
+
+### Q: How can I speed up prompt processing?
+Large weights are split into segments of at most 8192 along K. Smaller segments are faster for long prompts, but add NPU runs for each generated token. `RKNPU_MAX_K` sets the segment limit (256-8192). On an RK3588, `RKNPU_MAX_K=4096` gave +7-17% prompt speed and -2-6% generation speed.
+
+```sh
+RKNPU_MAX_K=4096 ./build/bin/llama-server -m ./model.gguf
+```
+
 ### Q: How can I run multiple model instances without memory conflicts?
 The Rockchip NPU has a strict 4GB limit per IOMMU domain. To run multiple instances, you can manually partition the available domains using the `RKNPU_DOMAINS` variable.
 
