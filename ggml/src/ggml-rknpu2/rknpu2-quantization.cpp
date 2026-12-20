@@ -27,7 +27,21 @@ void quantize_fp32_to_int8(const float * src, int8_t * dst, size_t n_elements, c
     if (num_scales == 1) {
         const float scale = scales[0];
         const float iscale = (scale == 0.0f) ? 0.0f : 1.0f / scale;
-        for (size_t i = 0; i < n_elements; ++i) {
+        size_t i = 0;
+#ifdef __ARM_NEON
+        const float32x4_t iscale_vec = vdupq_n_f32(iscale);
+        for (; i + 15 < n_elements; i += 16) {
+            // vcvtaq rounds half away from zero, same as roundf
+            int32x4_t q0 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(src + i +  0), iscale_vec));
+            int32x4_t q1 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(src + i +  4), iscale_vec));
+            int32x4_t q2 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(src + i +  8), iscale_vec));
+            int32x4_t q3 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(src + i + 12), iscale_vec));
+            int16x8_t h0 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            int16x8_t h1 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            vst1q_s8(dst + i, vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1)));
+        }
+#endif
+        for (; i < n_elements; ++i) {
             dst[i] = (int8_t)roundf(src[i] * iscale);
         }
     } else {

@@ -134,6 +134,15 @@ Rknpu2ConfigManager::Rknpu2ConfigManager() {
     rk3588_config.device_name = "RK3588";
     rk3588_config.active_cores = custom_cores.empty() ? std::vector<int>{0, 1, 2} : custom_cores;
     rk3588_config.max_k_limit = 8192;
+
+    // Smaller K segments speed up large batches but add NPU runs for single tokens
+    const char* env_max_k = std::getenv("RKNPU_MAX_K");
+    if (env_max_k != nullptr) {
+        const int max_k = std::atoi(env_max_k);
+        if (max_k >= 256 && max_k <= 8192) {
+            rk3588_config.max_k_limit = max_k;
+        }
+    }
     rk3588_config.hardware_pipelines = {
         {
             /* .pipeline_name = */ "W16A16_STANDARD",

@@ -12,9 +12,18 @@
 
 #include <omp.h>
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 #include <cassert>
 #include <cstring>
 #include <mutex>
+#include <atomic>
+#include <condition_variable>
+#include <thread>
+#include <chrono>
+#include <map>
 #include <string>
 #include <vector>
 #include <tuple>
@@ -27,6 +36,38 @@
 #include <sstream>
 
 #define UNUSED(x) (void)(x)
+
+// Phase timer for graph_compute, enabled with RKNPU_PROFILE=1
+struct rknpu_profiler {
+    enum phase { SETUP, PREP_A, RUN, COLLECT, N_PHASES };
+    bool enabled = false;
+    double t[N_PHASES] = {};
+    double t_outside = 0, t_inside = 0;
+    long n_mm = 0, n_runs = 0, n_graphs = 0, n_graphs_m1 = 0;
+    std::chrono::steady_clock::time_point last_end{};
+    struct shape_stat { long n = 0; double t_run = 0, t_core_sum = 0, t_core_max = 0; double bytes = 0; };
+    std::map<std::tuple<int,int,int>, shape_stat> shapes;
+    bool has_last = false;
+
+    rknpu_profiler() { const char * e = std::getenv("RKNPU_PROFILE"); enabled = e && atoi(e) > 0; }
+    static double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    ~rknpu_profiler() {
+        if (!enabled || n_graphs == 0) return;
+        static const char * names[N_PHASES] = {"setup", "prep_a", "run", "collect"};
+        fprintf(stderr, "RKNPU_PROFILE: graphs %ld (M=1: %ld), matmuls %ld, runs %ld\n", n_graphs, n_graphs_m1, n_mm, n_runs);
+        fprintf(stderr, "RKNPU_PROFILE: inside %.1f ms, outside (between graphs) %.1f ms\n", t_inside, t_outside);
+        for (int i = 0; i < N_PHASES; i++) {
+            fprintf(stderr, "RKNPU_PROFILE:   %-8s %10.1f ms  %5.1f%%  %8.1f us/matmul\n", names[i], t[i], 100.0 * t[i] / t_inside, 1000.0 * t[i] / std::max(1L, n_mm));
+        }
+        fprintf(stderr, "RKNPU_PROFILE: %6s %6s %6s %8s %10s %10s %10s %8s\n", "M", "K", "N", "count", "run us", "core avg", "core max", "GB/s");
+        for (auto & kv : shapes) {
+            auto & st = kv.second;
+            fprintf(stderr, "RKNPU_PROFILE: %6d %6d %6d %8ld %10.1f %10.1f %10.1f %8.2f\n", std::get<0>(kv.first), std::get<1>(kv.first), std::get<2>(kv.first), st.n,
+                1000.0 * st.t_run / st.n, 1000.0 * st.t_core_sum / st.n, 1000.0 * st.t_core_max / st.n, st.bytes / (st.t_run * 1e6));
+        }
+    }
+};
+static rknpu_profiler g_prof;
 
 // --- IOMMU Domain Manager ---
 
@@ -247,10 +288,13 @@ static std::vector<MatrixSegmentK> compute_k_segments(int K_op, int k_limit, int
         return segments;
     }
 
+    // Equal segments: a short tail segment costs almost as much as a full one
     int k_limit_aligned = (k_limit / alignment) * alignment;
+    int n_segs = (K_op + k_limit_aligned - 1) / k_limit_aligned;
+    int seg_size = ((K_op + n_segs - 1) / n_segs + alignment - 1) / alignment * alignment;
     int offset = 0;
     while (offset < K_op) {
-        int size = std::min(k_limit_aligned, K_op - offset);
+        int size = std::min(seg_size, K_op - offset);
         segments.push_back({offset, size});
         offset += size;
     }
@@ -337,6 +381,10 @@ struct rknpu_matmul_context {
     bool b_bound = false;
     std::shared_ptr<rknn_tensor_mem> mem_B;
 
+    // Currently bound A and C buffers, to skip redundant rknn_matmul_set_io_mem calls
+    std::shared_ptr<rknn_tensor_mem> bound_A;
+    std::shared_ptr<rknn_tensor_mem> bound_C;
+
     rknpu_matmul_context(int M, int K, int N, rknn_matmul_type type, int32_t domain_id) {
         memset(&info, 0, sizeof(info));
         info.M = M;
@@ -360,10 +408,126 @@ struct rknpu_matmul_context {
     }
 };
 
+// Runs one rknn_matmul_run per NPU core at the same time, on persistent threads outside the OpenMP pool.
+// Only the threads that get a job wake up, and the OpenMP pool of the CPU backend stays untouched.
+// Workers sleep while they wait: a spinning worker takes a CPU away from the busy-waiting CPU backend threads.
+// The calling thread spins while the other jobs finish, because no other work can use its CPU then.
+struct rknpu_run_pool {
+    struct slot {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<bool> has_job{false};
+        std::atomic<bool> stop{false};
+        rknn_matmul_ctx job = 0;
+        double * time_ms = nullptr;
+        std::thread thread;
+    };
+
+    std::vector<std::unique_ptr<slot>> slots;
+    std::atomic<int> n_pending{0};
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    static constexpr int64_t spin_us = 200;
+
+    static void cpu_relax() {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+    }
+
+    // Spin until pred() is true or spin_us has passed; return pred()
+    template <typename P>
+    bool spin_wait(const P & pred) const {
+        if (pred()) return true;
+        const auto t_end = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+        for (int i = 1; ; i++) {
+            if (pred()) return true;
+            if ((i & 63) == 0 && std::chrono::steady_clock::now() > t_end) return pred();
+            cpu_relax();
+        }
+    }
+
+    static void run_one(rknn_matmul_ctx ctx, double * time_ms) {
+        const double t0 = time_ms ? rknpu_profiler::now_ms() : 0;
+        int ret = rknn_matmul_run(ctx);
+        if (ret != RKNN_SUCC) {
+            fprintf(stderr, "RKNN error %d in rknn_matmul_run\n", ret);
+        }
+        if (time_ms) *time_ms = rknpu_profiler::now_ms() - t0;
+    }
+
+    void worker(slot * sl) {
+        auto ready = [sl] { return sl->has_job.load(std::memory_order_acquire) || sl->stop.load(std::memory_order_acquire); };
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(sl->mu);
+                sl->cv.wait(lock, ready);
+            }
+            if (sl->stop.load(std::memory_order_acquire)) return;
+            sl->has_job.store(false, std::memory_order_relaxed);
+            run_one(sl->job, sl->time_ms);
+            if (n_pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lock(done_mu);
+                done_cv.notify_one();
+            }
+        }
+    }
+
+    // ctxs[0] runs on the calling thread, the others on the workers
+    void run(const std::vector<rknn_matmul_ctx> & ctxs, double * times_ms) {
+        const int n = (int)ctxs.size();
+        while ((int)slots.size() < n - 1) {
+            slots.push_back(std::make_unique<slot>());
+            slot * sl = slots.back().get();
+            sl->thread = std::thread([this, sl] { worker(sl); });
+        }
+        n_pending.store(n - 1, std::memory_order_release);
+        for (int i = 1; i < n; i++) {
+            slot * sl = slots[i - 1].get();
+            sl->job = ctxs[i];
+            sl->time_ms = times_ms ? &times_ms[i] : nullptr;
+            {
+                std::lock_guard<std::mutex> lock(sl->mu);
+                sl->has_job.store(true, std::memory_order_release);
+            }
+            sl->cv.notify_one();
+        }
+        if (n > 0) run_one(ctxs[0], times_ms ? &times_ms[0] : nullptr);
+        auto done = [this] { return n_pending.load(std::memory_order_acquire) == 0; };
+        if (!spin_wait(done)) {
+            std::unique_lock<std::mutex> lock(done_mu);
+            done_cv.wait(lock, done);
+        }
+    }
+
+    ~rknpu_run_pool() {
+        for (auto & sl : slots) {
+            {
+                std::lock_guard<std::mutex> lock(sl->mu);
+                sl->stop.store(true, std::memory_order_release);
+            }
+            sl->cv.notify_one();
+            sl->thread.join();
+        }
+    }
+};
+
 // Backend main context
 struct ggml_backend_rknpu_context {
     std::string name;
     std::mutex mutex;
+
+    rknpu_run_pool run_pool;
+
+    // A and C buffers must be freed before the contexts that created them
+    ~ggml_backend_rknpu_context() {
+        for (auto & kv : matmul_ctx_cache) {
+            kv.second->bound_A.reset();
+            kv.second->bound_C.reset();
+        }
+        a_buffer_cache.clear();
+        c_buffer_cache.clear();
+    }
 
     // RKNN matmul contexts cache (tensor_fd, offset, M, K, N, core_id, type, domain_id)
     std::unordered_map<std::tuple<uintptr_t, size_t, int, int, int, int, int, int>, std::shared_ptr<rknpu_matmul_context>, TupleHasher> matmul_ctx_cache;
@@ -422,6 +586,22 @@ static void ggml_backend_rknpu_free(ggml_backend_t backend) {
     delete backend;
 }
 
+static float row_amax(const float * x, int n) {
+    float amax = 0.0f;
+    int k = 0;
+#ifdef __ARM_NEON
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    for (; k + 3 < n; k += 4) {
+        vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(x + k)));
+    }
+    amax = vmaxvq_f32(vmax);
+#endif
+    for (; k < n; ++k) {
+        amax = std::max(amax, std::abs(x[k]));
+    }
+    return amax;
+}
+
 // Function for acquiring a pointer for tensor data
 static void* get_tensor_real_ptr(const struct ggml_tensor* tensor) {
     if (!tensor || !tensor->data) return nullptr;
@@ -474,15 +654,39 @@ static std::shared_ptr<rknn_tensor_mem> get_tensor_buffer(
     return mem_shared;
 }
 
+// Run fn(m) for all rows; small batches stay on the calling thread
+template <typename F>
+static void rknpu_parallel_rows(int M, const F & fn) {
+    if (M < 8) {
+        for (int m = 0; m < M; ++m) fn(m);
+        return;
+    }
+    #pragma omp parallel for
+    for (int m = 0; m < M; ++m) fn(m);
+}
+
 static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph* cgraph) {
     auto* backend_ctx = (ggml_backend_rknpu_context*)backend->context;
 
     // Getting the current device configuration once
     const auto& config = rknpu2_configuration::Rknpu2ConfigManager::get_instance().get_current_config();
 
+    double prof_t = 0, prof_graph_t0 = 0;
+#define PROF_MARK(ph) if (g_prof.enabled) { double _n = rknpu_profiler::now_ms(); g_prof.t[rknpu_profiler::ph] += _n - prof_t; prof_t = _n; }
+    if (g_prof.enabled) {
+        auto now = std::chrono::steady_clock::now();
+        if (g_prof.has_last) g_prof.t_outside += std::chrono::duration<double, std::milli>(now - g_prof.last_end).count();
+        prof_graph_t0 = rknpu_profiler::now_ms();
+        g_prof.n_graphs++;
+        bool m1 = false;
+        for (int i = 0; i < cgraph->n_nodes; i++) if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[1]->ne[1] == 1) { m1 = true; break; }
+        g_prof.n_graphs_m1 += m1;
+    }
+
     for (int node_i = 0; node_i < cgraph->n_nodes; node_i++) {
         struct ggml_tensor* node = cgraph->nodes[node_i];
         if (node->op != GGML_OP_MUL_MAT) continue;
+        if (g_prof.enabled) { prof_t = rknpu_profiler::now_ms(); g_prof.n_mm++; }
 
         const struct ggml_tensor* src0 = node->src[0]; // Weights      :  (K x N)
         const struct ggml_tensor* src1 = node->src[1]; // Activations  :  (M x K)
@@ -560,32 +764,39 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         float* dst_data = (float*)get_tensor_real_ptr(dst);
         memset(dst_data, 0, (size_t)M * N * sizeof(float));
 
+        // Map values are not copied: unordered_map keeps element addresses stable until erase
+        static const std::vector<float> empty_floats;
+        static const std::vector<LowRankSegmentFactors> empty_factors;
+
         // Acquiring the Hadamard vector
-        std::vector<float> s_vec;
+        const std::vector<float> * s_vec_p = &empty_floats;
         if (is_hadamard) {
             std::lock_guard<std::mutex> lock(src0_buf_ctx->mutex);
             auto it = src0_buf_ctx->hadamard_s_vectors.find(src0);
             GGML_ASSERT(it != src0_buf_ctx->hadamard_s_vectors.end() && "Hadamard 's' vector not found");
-            s_vec = it->second;
+            s_vec_p = &it->second;
         }
+        const std::vector<float> & s_vec = *s_vec_p;
 
         // Acquiring the Low-Rank Approximation factors
-        std::vector<LowRankSegmentFactors> lowrank_factors;
+        const std::vector<LowRankSegmentFactors> * lowrank_factors_p = &empty_factors;
         if (is_lowrank) {
             std::lock_guard<std::mutex> lock(src0_buf_ctx->mutex);
             auto it = src0_buf_ctx->lowrank_segment_factors.find(src0);
             GGML_ASSERT(it != src0_buf_ctx->lowrank_segment_factors.end() && "Low-Rank Approximation factors not found");
-            lowrank_factors = it->second;
+            lowrank_factors_p = &it->second;
         }
+        const std::vector<LowRankSegmentFactors> & lowrank_factors = *lowrank_factors_p;
 
         // Calculating the B-matrix scale
-        std::vector<float> scales_B_grid;
+        const std::vector<float> * scales_B_grid_p = &empty_floats;
         if (pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT8 || pipeline->npu_type_b == rknpu2_configuration::NPU_TYPE_INT4) {
             std::lock_guard<std::mutex> lock(src0_buf_ctx->mutex);
             auto it = src0_buf_ctx->quantized_tensor_scales.find(src0);
             GGML_ASSERT(it != src0_buf_ctx->quantized_tensor_scales.end() && "Quantized scales grid not found");
-            scales_B_grid = it->second;
+            scales_B_grid_p = &it->second;
         }
+        const std::vector<float> & scales_B_grid = *scales_B_grid_p;
 
         // Calculating tensor packed size
         size_t type_size_packed = 0;
@@ -644,6 +855,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 }
             }
 
+            PROF_MARK(SETUP);
             // ===========================================
             // ========== 2. Preparing A-matrix ==========
             // ===========================================
@@ -662,8 +874,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 const float* x = (const float*)get_tensor_real_ptr(src1);
                 const int row_stride = (int)(src1->nb[1] / sizeof(float));
 
-                #pragma omp parallel for
-                for (int m = 0; m < M; ++m) {
+                auto prep_row = [&](int m) {
                     const float* src_row = x + (size_t)m * row_stride;
 
                     // Thread-local reusable buffers
@@ -693,8 +904,15 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                     for (size_t idx = 0; idx < num_a_matrices; ++idx) {
                         if (is_lowrank) {
                             const float* v_seg = lowrank_factors[k_idx * num_a_matrices + idx].v.data();
-                            for (int k = 0; k < K_seg_op; ++k) {
-                                ready_row[k] = hadamard_row[k_seg.offset_k + k] * v_seg[k];
+                            const float* h_seg = hadamard_row + k_seg.offset_k;
+                            int k = 0;
+#ifdef __ARM_NEON
+                            for (; k + 3 < K_seg_op; k += 4) {
+                                vst1q_f32(ready_row + k, vmulq_f32(vld1q_f32(h_seg + k), vld1q_f32(v_seg + k)));
+                            }
+#endif
+                            for (; k < K_seg_op; ++k) {
+                                ready_row[k] = h_seg[k] * v_seg[k];
                             }
                         } else {
                             memcpy(ready_row, hadamard_row + k_seg.offset_k, K_seg_op * sizeof(float));
@@ -710,8 +928,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                             rknpu2_quantization::convert_fp32_to_fp16(ready_row, dst_row, K_seg_op);
                         }
                         else if (pipeline->npu_type_a == rknpu2_configuration::NPU_TYPE_INT8) {
-                            float amax_m = 0.0f;
-                            for (int k = 0; k < K_seg_op; ++k) amax_m = std::max(amax_m, std::abs(ready_row[k]));
+                            float amax_m = row_amax(ready_row, K_seg_op);
                             scale_m = amax_m / 127.0f;
 
                             int8_t* dst_ptr = (int8_t*)dst_base;
@@ -728,19 +945,20 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                             rknpu2_quantization::quantize_fp32_to_int4_packed(ready_row, dst_row, K_seg_op, &scale_m, 1);
                         }
                     }
-                }
+                };
+                rknpu_parallel_rows(M, prep_row);
 
                 // Assigning A-matrices to the contexts for the parallel execution
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
                     auto& mem_a = mem_A_segments[is_lowrank ? idx : 0];
-                    RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctxs[idx]->ctx, mem_a.get(), &matmul_ctxs[idx]->io_attr.A), "set_io_mem A for core");
+                    if (matmul_ctxs[idx]->bound_A != mem_a) {
+                        RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctxs[idx]->ctx, mem_a.get(), &matmul_ctxs[idx]->io_attr.A), "set_io_mem A for core");
+                        matmul_ctxs[idx]->bound_A = mem_a;
+                    }
                 }
 
-                // Syncing the A-matrices to the device
-                const size_t num_syncs = is_lowrank ? num_active_segments : 1;
-                for (size_t idx = 0; idx < num_syncs; idx++) {
-                    RKNN_CHECK(rknn_mem_sync(matmul_ctxs[idx]->ctx, mem_A_segments[idx].get(), RKNN_MEMORY_SYNC_TO_DEVICE), "sync A TO_DEVICE");
-                }
+                PROF_MARK(PREP_A);
+                // No rknn_mem_sync here: rknn_matmul_run flushes the bound A buffer and invalidates the bound C buffer itself
             }
 
             // ===========================================
@@ -756,35 +974,43 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                     if (!mem_C_segments[idx]) return GGML_STATUS_FAILED;
 
                     // Assigning C-matrix to current context for the parallel execution
-                    RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctx->ctx, mem_C_segments[idx].get(), &matmul_ctx->io_attr.C), "set_io_mem C");
-                }
-            }
-
-            // ==========================================
-            // ========== 4. Running operation ==========
-            // ==========================================
-            {
-                #pragma omp parallel for num_threads(num_active_segments)
-                for (size_t idx = 0; idx < num_active_segments; idx++) {
-                    int ret = rknn_matmul_run(matmul_ctxs[idx]->ctx);
-                    if (ret != RKNN_SUCC) {
-                        // Handle error
+                    if (matmul_ctx->bound_C != mem_C_segments[idx]) {
+                        RKNN_CHECK(rknn_matmul_set_io_mem(matmul_ctx->ctx, mem_C_segments[idx].get(), &matmul_ctx->io_attr.C), "set_io_mem C");
+                        matmul_ctx->bound_C = mem_C_segments[idx];
                     }
                 }
             }
 
+            PROF_MARK(SETUP);
+            double core_t[8] = {};
+            // ==========================================
+            // ========== 4. Running operation ==========
+            // ==========================================
+            {
+                if (g_prof.enabled) g_prof.n_runs += num_active_segments;
+                std::vector<rknn_matmul_ctx> run_ctxs(num_active_segments);
+                for (size_t idx = 0; idx < num_active_segments; idx++) {
+                    run_ctxs[idx] = matmul_ctxs[idx]->ctx;
+                }
+                backend_ctx->run_pool.run(run_ctxs, g_prof.enabled && num_active_segments <= 8 ? core_t : nullptr);
+            }
+
+            if (g_prof.enabled) {
+                double dt = rknpu_profiler::now_ms() - prof_t;
+                auto & st = g_prof.shapes[std::make_tuple(M_op, K_seg_op, N)];
+                st.n++; st.t_run += dt; st.bytes += (double)K_seg_op * N;
+                double mx = 0;
+                for (size_t i = 0; i < num_active_segments && i < 8; i++) { st.t_core_sum += core_t[i] / num_active_segments; mx = std::max(mx, core_t[i]); }
+                st.t_core_max += mx;
+            }
+            PROF_MARK(RUN);
             // ===========================================
             // ========== 5. Collecting results ==========
             // ===========================================
             {
-                for (size_t idx = 0; idx < num_active_segments; idx++) {
-                    RKNN_CHECK(rknn_mem_sync(matmul_ctxs[idx]->ctx, mem_C_segments[idx].get(), RKNN_MEMORY_SYNC_FROM_DEVICE), "sync C FROM_DEVICE");
-                }
-
                 const float hadamard_divisor = pipeline->use_hadamard ? (float)K_op : 1.0f;
 
-                #pragma omp parallel for
-                for (int m = 0; m < M; m++) {
+                auto collect_row = [&](int m) {
                     // Handling types and quantizations
                     switch (pipeline->npu_type_c) {
                         case rknpu2_configuration::NPU_TYPE_FP32: {
@@ -817,8 +1043,22 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
                                 const float* u_seg = is_lowrank ? lowrank_factors[k_idx * num_active_segments + idx].u.data() : nullptr;
                                 const float* scales_A = is_lowrank ? scales_A_per_segment[idx].data() : scales_A_per_segment[0].data();
-                                for(int n=0; n<N_segment; ++n) {
-                                    float scale_B = is_lowrank ? u_seg[n] : (wscale ? wscale[n] : 1.0f);
+                                const float* scales_B = is_lowrank ? u_seg : wscale;
+                                int n = 0;
+#ifdef __ARM_NEON
+                                if (scales_B) {
+                                    const float32x4_t sa = vdupq_n_f32(scales_A[m]);
+                                    const float32x4_t hd = vdupq_n_f32(hadamard_divisor);
+                                    for (; n + 3 < N_segment; n += 4) {
+                                        float32x4_t ds = vmulq_f32(sa, vld1q_f32(scales_B + n));
+                                        if (hadamard_divisor != 1.0f) ds = vdivq_f32(ds, hd);
+                                        float32x4_t c = vcvtq_f32_s32(vld1q_s32(src_ptr + n));
+                                        vst1q_f32(dst_ptr + n, vaddq_f32(vld1q_f32(dst_ptr + n), vmulq_f32(c, ds)));
+                                    }
+                                }
+#endif
+                                for(; n<N_segment; ++n) {
+                                    float scale_B = scales_B ? scales_B[n] : 1.0f;
                                     float dequant_scale = (scales_A[m] * scale_B) / hadamard_divisor;
                                     dst_ptr[n] += (float)src_ptr[n] * dequant_scale;
                                 }
@@ -849,11 +1089,19 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                             // This should not be reached if config is correct
                             break;
                     }
-                }
+                };
+                rknpu_parallel_rows(M, collect_row);
             }
+            PROF_MARK(COLLECT);
         }
     }
 
+    if (g_prof.enabled) {
+        g_prof.t_inside += rknpu_profiler::now_ms() - prof_graph_t0;
+        g_prof.last_end = std::chrono::steady_clock::now();
+        g_prof.has_last = true;
+    }
+#undef PROF_MARK
     return GGML_STATUS_SUCCESS;
 }
 
