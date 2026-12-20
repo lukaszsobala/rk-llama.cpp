@@ -1458,6 +1458,11 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
                 return false;
             }
 
+            // The NPU path writes an F32 result
+            if (op->type != GGML_TYPE_F32) {
+                return false;
+            }
+
             // Rejecting activation precision that the NPU cannot provide
             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                 return false;
